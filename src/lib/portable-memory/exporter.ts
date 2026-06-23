@@ -9,6 +9,7 @@ import {
   type PortableMemoryPackage,
   type PortableMemoryPackageClass,
 } from "@/lib/portable-memory/schema";
+import { loadPortableMemorySnapshot } from "@/lib/portable-memory/snapshots";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import type { PlatformMode } from "@/lib/platform/types";
 
@@ -16,6 +17,7 @@ const exportDirectory = path.join(process.cwd(), ".data", "exports");
 
 export type ExportPortableMemoryPackageInput = {
   matterReferenceCode: string;
+  snapshotId?: string;
   exportedBy?: string;
   exporterVersion?: string;
   packageClass?: PortableMemoryPackageClass;
@@ -31,6 +33,32 @@ export type ExportPortableMemoryPackageResult = {
 export async function exportPortableMemoryPackage(
   input: ExportPortableMemoryPackageInput,
 ): Promise<ExportPortableMemoryPackageResult> {
+  if (input.snapshotId) {
+    const snapshot = await loadPortableMemorySnapshot(input.snapshotId);
+    const packageData = snapshot.packageData;
+    const outputPath = await writePortableMemoryPackage(
+      packageData,
+      `${sanitizeForFileName(snapshot.matterReferenceCode)}-snapshot-v${snapshot.snapshotVersion}`,
+    );
+
+    return {
+      outputPath,
+      packageData,
+    };
+  }
+
+  const packageData = await buildPortableMemoryPackage(input);
+  const outputPath = await writePortableMemoryPackage(packageData, sanitizeForFileName(packageData.manifest.sourceMatterReferenceCode));
+
+  return {
+    outputPath,
+    packageData,
+  };
+}
+
+export async function buildPortableMemoryPackage(
+  input: ExportPortableMemoryPackageInput,
+): Promise<PortableMemoryPackage> {
   const state = await readPlatformState();
   const matter = state.matters.find((candidate) => candidate.referenceCode === input.matterReferenceCode);
 
@@ -131,15 +159,16 @@ export async function exportPortableMemoryPackage(
     throw new Error(`Portable memory package validation failed: ${validation.errors.join(" ")}`);
   }
 
+  return packageData;
+}
+
+export async function writePortableMemoryPackage(packageData: PortableMemoryPackage, fileNamePrefix: string): Promise<string> {
   await mkdir(exportDirectory, { recursive: true });
-  const fileName = `${sanitizeForFileName(matter.referenceCode)}-${sourceRuntimeMode}-${exportTimestamp.replace(/[:.]/g, "-")}.portable-memory.json`;
+  const fileName = `${fileNamePrefix}-${packageData.manifest.sourceRuntimeMode}-${packageData.manifest.exportTimestamp.replace(/[:.]/g, "-")}.portable-memory.json`;
   const outputPath = path.join(exportDirectory, fileName);
   await writeFile(outputPath, JSON.stringify(packageData, null, 2), "utf8");
 
-  return {
-    outputPath,
-    packageData,
-  };
+  return outputPath;
 }
 
 function sanitizeForFileName(value: string): string {
