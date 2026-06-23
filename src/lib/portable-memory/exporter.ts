@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { readPlatformState } from "@/lib/platform/store";
 import {
+  createPortableMemoryIntegrityMetadata,
   portableMemoryPackageFormatVersion,
   portableMemorySchemaVersion,
   validatePortableMemoryPackage,
@@ -10,7 +10,7 @@ import {
   type PortableMemoryPackageClass,
 } from "@/lib/portable-memory/schema";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
-import type { PlatformMode, PlatformState } from "@/lib/platform/types";
+import type { PlatformMode } from "@/lib/platform/types";
 
 const exportDirectory = path.join(process.cwd(), ".data", "exports");
 
@@ -56,7 +56,7 @@ export async function exportPortableMemoryPackage(
   const sourceRuntimeMode: PlatformMode = isSupabaseConfigured() ? "supabase-ready" : "local-fallback";
 
   const packageDataBase: Omit<PortableMemoryPackage, "manifest"> & {
-    manifestBase: Omit<PortableMemoryPackage["manifest"], "packageId">;
+    manifestBase: Omit<PortableMemoryPackage["manifest"], "packageId" | "integrity">;
   } = {
     manifestBase: {
       packageFormatVersion: portableMemoryPackageFormatVersion,
@@ -111,10 +111,15 @@ export async function exportPortableMemoryPackage(
     },
   };
 
-  const packageId = createPackageId(packageDataBase);
+  const { packageId, integrity } = createPortableMemoryIntegrityMetadata({
+    manifest: packageDataBase.manifestBase,
+    provenance: packageDataBase.provenance,
+    payload: packageDataBase.payload,
+  });
   const packageData: PortableMemoryPackage = {
     manifest: {
       packageId,
+      integrity,
       ...packageDataBase.manifestBase,
     },
     provenance: packageDataBase.provenance,
@@ -135,19 +140,6 @@ export async function exportPortableMemoryPackage(
     outputPath,
     packageData,
   };
-}
-
-function createPackageId(value: {
-  manifestBase: Record<string, unknown>;
-  provenance: Record<string, unknown>;
-  payload: Record<string, unknown>;
-}): string {
-  const digest = createHash("sha256")
-    .update(JSON.stringify(value))
-    .digest("hex")
-    .slice(0, 16);
-
-  return `pkg_${digest}`;
 }
 
 function sanitizeForFileName(value: string): string {

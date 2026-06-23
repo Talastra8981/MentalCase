@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { exportPortableMemoryPackage } from "@/lib/portable-memory/exporter";
-import { validatePortableMemoryPackage } from "@/lib/portable-memory/schema";
+import { validatePortableMemoryPackage, type PortableMemoryPackage } from "@/lib/portable-memory/schema";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,10 +37,29 @@ async function main() {
     throw new Error("No synthetic demo matter was available to export.");
   }
 
-  const written = JSON.parse(await readFile(exported.outputPath, "utf8")) as unknown;
+  const written = JSON.parse(await readFile(exported.outputPath, "utf8")) as PortableMemoryPackage;
   const validation = validatePortableMemoryPackage(written);
   if (!validation.valid) {
     throw new Error(`Written portable memory package failed validation: ${validation.errors.join(" ")}`);
+  }
+
+  const tamperedPackage = {
+    ...written,
+    payload: {
+      ...written.payload,
+      documents: written.payload.documents.map((document, index) => (
+        index === 0
+          ? {
+              ...document,
+              title: `${document.title} (tampered)`,
+            }
+          : document
+      )),
+    },
+  };
+  const tamperedValidation = validatePortableMemoryPackage(tamperedPackage);
+  if (tamperedValidation.valid) {
+    throw new Error("Tampered exported portable memory package unexpectedly passed validation.");
   }
 
   console.log(
@@ -50,8 +69,10 @@ async function main() {
         packageId: exported.packageData.manifest.packageId,
         matterReferenceCode: exported.packageData.manifest.sourceMatterReferenceCode,
         dataSourceMode: exported.packageData.manifest.sourceRuntimeMode,
+        integrity: exported.packageData.manifest.integrity,
         snapshotMetrics: exported.packageData.manifest.snapshotMetrics,
         validation,
+        tamperedValidation,
       },
       null,
       2,

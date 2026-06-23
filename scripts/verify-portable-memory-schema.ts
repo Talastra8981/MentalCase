@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import {
+  createPortableMemoryIntegrityMetadata,
   portableMemoryPackageFormatVersion,
   portableMemorySchemaVersion,
   validatePortableMemoryPackage,
   type PortableMemoryPackage,
 } from "@/lib/portable-memory/schema";
 
-const syntheticPackage: PortableMemoryPackage = {
+const syntheticPackageBase = {
   manifest: {
-    packageId: "pkg-demo-memory-v1",
     packageFormatVersion: portableMemoryPackageFormatVersion,
     memorySchemaVersion: portableMemorySchemaVersion,
     packageClass: "full-memory-package",
@@ -253,6 +253,19 @@ const syntheticPackage: PortableMemoryPackage = {
       },
     ],
   },
+} satisfies Omit<PortableMemoryPackage, "manifest"> & {
+  manifest: Omit<PortableMemoryPackage["manifest"], "packageId" | "integrity">;
+};
+
+const syntheticIntegrity = createPortableMemoryIntegrityMetadata(syntheticPackageBase);
+const syntheticPackage: PortableMemoryPackage = {
+  manifest: {
+    packageId: syntheticIntegrity.packageId,
+    integrity: syntheticIntegrity.integrity,
+    ...syntheticPackageBase.manifest,
+  },
+  provenance: syntheticPackageBase.provenance,
+  payload: syntheticPackageBase.payload,
 };
 
 const validResult = validatePortableMemoryPackage(syntheticPackage);
@@ -276,11 +289,34 @@ assert.ok(
   `Unexpected invalid-package errors: ${invalidResult.errors.join(", ")}`,
 );
 
+const tamperedPackage = {
+  ...syntheticPackage,
+  payload: {
+    ...syntheticPackage.payload,
+    documents: syntheticPackage.payload.documents.map((document, index) => (
+      index === 0
+        ? {
+            ...document,
+            title: "Synthetic Demo Document (tampered)",
+          }
+        : document
+    )),
+  },
+};
+
+const tamperedResult = validatePortableMemoryPackage(tamperedPackage);
+assert.equal(tamperedResult.valid, false, "Expected tampered package to fail integrity validation.");
+assert.ok(
+  tamperedResult.errors.includes("manifest.integrity.packageChecksum does not match package contents."),
+  `Unexpected tampered-package errors: ${tamperedResult.errors.join(", ")}`,
+);
+
 console.log(
   JSON.stringify(
     {
       validPackage: validResult,
       invalidPackage: invalidResult,
+      tamperedPackage: tamperedResult,
     },
     null,
     2,

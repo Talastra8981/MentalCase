@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   CanonicalEntityRecord,
   ChunkRecord,
@@ -14,10 +15,38 @@ import type {
 
 export const portableMemoryPackageFormatVersion = "1.0.0" as const;
 export const portableMemorySchemaVersion = "phase2a-portable-memory-v1" as const;
+export const portableMemoryChecksumAlgorithm = "sha256" as const;
+export const portableMemoryCanonicalization = "json-stable-v1" as const;
 
 export type PortableMemoryPackageClass = "full-memory-package" | "derived-memory-package" | "review-package";
 export type PortableMemoryAttachmentPolicy = "none" | "references-only" | "embedded";
 export type PortableMemoryDataClassification = "synthetic-demo" | "mixed" | "production";
+
+export type PortableMemoryIntegritySectionName =
+  | "manifest"
+  | "provenance"
+  | "matter"
+  | "documents"
+  | "chunks"
+  | "citations"
+  | "canonicalEntities"
+  | "entityRelationships"
+  | "timelineEvents"
+  | "graphNodes"
+  | "graphEdges"
+  | "evidenceLinks";
+
+export type PortableMemoryIntegritySection = {
+  recordCount: number;
+  checksum: string;
+};
+
+export type PortableMemoryIntegrityMetadata = {
+  checksumAlgorithm: typeof portableMemoryChecksumAlgorithm;
+  canonicalization: typeof portableMemoryCanonicalization;
+  packageChecksum: string;
+  sections: Record<PortableMemoryIntegritySectionName, PortableMemoryIntegritySection>;
+};
 
 export type PortableMemoryPackageManifest = {
   packageId: string;
@@ -33,6 +62,7 @@ export type PortableMemoryPackageManifest = {
   sourceOrganizationId: string;
   dataClassification: PortableMemoryDataClassification;
   attachmentPolicy: PortableMemoryAttachmentPolicy;
+  integrity: PortableMemoryIntegrityMetadata;
   snapshotMetrics: {
     documentCount: number;
     chunkCount: number;
@@ -80,6 +110,13 @@ export type PortableMemoryPackageValidationResult = {
   errors: string[];
 };
 
+type PortableMemoryPackageForIntegrity = Omit<PortableMemoryPackage, "manifest"> & {
+  manifest: Omit<PortableMemoryPackageManifest, "packageId" | "integrity"> & {
+    packageId?: string;
+    integrity?: PortableMemoryIntegrityMetadata;
+  };
+};
+
 export function validatePortableMemoryPackage(value: unknown): PortableMemoryPackageValidationResult {
   const errors: string[] = [];
 
@@ -111,6 +148,7 @@ export function validatePortableMemoryPackage(value: unknown): PortableMemoryPac
     requireOneOf(manifest.sourceRuntimeMode, ["local-fallback", "supabase-ready"], "manifest.sourceRuntimeMode", errors);
     requireOneOf(manifest.dataClassification, ["synthetic-demo", "mixed", "production"], "manifest.dataClassification", errors);
     requireOneOf(manifest.attachmentPolicy, ["none", "references-only", "embedded"], "manifest.attachmentPolicy", errors);
+    validateIntegrityMetadata(manifest.integrity, errors);
 
     if (!isRecord(manifest.snapshotMetrics)) {
       errors.push("manifest.snapshotMetrics must be an object.");
@@ -178,10 +216,101 @@ export function validatePortableMemoryPackage(value: unknown): PortableMemoryPac
     compareArrayCount(payload.evidenceLinks, manifest.snapshotMetrics, "evidenceLinkCount", "payload.evidenceLinks", errors);
   }
 
+  if (errors.length === 0) {
+    errors.push(...validatePortableMemoryPackageIntegrity(value as PortableMemoryPackage));
+  }
+
   return {
     valid: errors.length === 0,
     errors,
   };
+}
+
+export function createPortableMemoryIntegrityMetadata(
+  value: PortableMemoryPackageForIntegrity,
+): { packageId: string; integrity: PortableMemoryIntegrityMetadata } {
+  const packageChecksum = checksumPortableMemoryValue(stripPackageComputedFields(value));
+  const packageId = `pkg_${packageChecksum.slice(0, 16)}`;
+  const manifestWithPackageId = {
+    ...value.manifest,
+    packageId,
+  };
+
+  return {
+    packageId,
+    integrity: {
+      checksumAlgorithm: portableMemoryChecksumAlgorithm,
+      canonicalization: portableMemoryCanonicalization,
+      packageChecksum,
+      sections: {
+        manifest: createIntegritySection(stripManifestIntegrity(manifestWithPackageId)),
+        provenance: createIntegritySection(value.provenance),
+        matter: createIntegritySection(value.payload.matter),
+        documents: createIntegritySection(value.payload.documents),
+        chunks: createIntegritySection(value.payload.chunks),
+        citations: createIntegritySection(value.payload.citations),
+        canonicalEntities: createIntegritySection(value.payload.canonicalEntities),
+        entityRelationships: createIntegritySection(value.payload.entityRelationships),
+        timelineEvents: createIntegritySection(value.payload.timelineEvents),
+        graphNodes: createIntegritySection(value.payload.graphNodes),
+        graphEdges: createIntegritySection(value.payload.graphEdges),
+        evidenceLinks: createIntegritySection(value.payload.evidenceLinks),
+      },
+    },
+  };
+}
+
+export function validatePortableMemoryPackageIntegrity(value: PortableMemoryPackage): string[] {
+  const errors: string[] = [];
+  const integrity = value.manifest.integrity;
+
+  if (!integrity) {
+    return ["manifest.integrity must be present."];
+  }
+
+  const recomputedPackageChecksum = checksumPortableMemoryValue(stripPackageComputedFields(value));
+  if (integrity.packageChecksum !== recomputedPackageChecksum) {
+    errors.push("manifest.integrity.packageChecksum does not match package contents.");
+  }
+
+  const expectedPackageId = `pkg_${recomputedPackageChecksum.slice(0, 16)}`;
+  if (value.manifest.packageId !== expectedPackageId) {
+    errors.push("manifest.packageId does not match the deterministic package checksum.");
+  }
+
+  const sectionChecks: Array<[PortableMemoryIntegritySectionName, unknown, number]> = [
+    ["manifest", stripManifestIntegrity(value.manifest), 1],
+    ["provenance", value.provenance, 1],
+    ["matter", value.payload.matter, 1],
+    ["documents", value.payload.documents, value.payload.documents.length],
+    ["chunks", value.payload.chunks, value.payload.chunks.length],
+    ["citations", value.payload.citations, value.payload.citations.length],
+    ["canonicalEntities", value.payload.canonicalEntities, value.payload.canonicalEntities.length],
+    ["entityRelationships", value.payload.entityRelationships, value.payload.entityRelationships.length],
+    ["timelineEvents", value.payload.timelineEvents, value.payload.timelineEvents.length],
+    ["graphNodes", value.payload.graphNodes, value.payload.graphNodes.length],
+    ["graphEdges", value.payload.graphEdges, value.payload.graphEdges.length],
+    ["evidenceLinks", value.payload.evidenceLinks, value.payload.evidenceLinks.length],
+  ];
+
+  for (const [sectionName, sectionValue, expectedCount] of sectionChecks) {
+    const actualSection = integrity.sections[sectionName];
+    if (!actualSection) {
+      errors.push(`manifest.integrity.sections.${sectionName} must be present.`);
+      continue;
+    }
+
+    if (actualSection.recordCount !== expectedCount) {
+      errors.push(`manifest.integrity.sections.${sectionName}.recordCount does not match package contents.`);
+    }
+
+    const expectedChecksum = checksumPortableMemoryValue(sectionValue);
+    if (actualSection.checksum !== expectedChecksum) {
+      errors.push(`manifest.integrity.sections.${sectionName}.checksum does not match package contents.`);
+    }
+  }
+
+  return errors;
 }
 
 function compareArrayCount(
@@ -198,6 +327,107 @@ function compareArrayCount(
   if (value.length !== metrics[metricKey]) {
     errors.push(`${fieldName} length must match manifest.snapshotMetrics.${metricKey}.`);
   }
+}
+
+function createIntegritySection(value: unknown): PortableMemoryIntegritySection {
+  return {
+    recordCount: Array.isArray(value) ? value.length : 1,
+    checksum: checksumPortableMemoryValue(value),
+  };
+}
+
+function checksumPortableMemoryValue(value: unknown): string {
+  return createHash(portableMemoryChecksumAlgorithm)
+    .update(stableStringify(value))
+    .digest("hex");
+}
+
+function stableStringify(value: unknown): string {
+  return JSON.stringify(sortJsonValue(value));
+}
+
+function sortJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => sortJsonValue(entry));
+  }
+
+  if (!isRecord(value)) {
+    return value;
+  }
+
+  return Object.keys(value)
+    .sort()
+    .reduce<Record<string, unknown>>((accumulator, key) => {
+      accumulator[key] = sortJsonValue(value[key]);
+      return accumulator;
+    }, {});
+}
+
+function stripPackageComputedFields(value: PortableMemoryPackageForIntegrity): PortableMemoryPackageForIntegrity {
+  return {
+    ...value,
+    manifest: stripManifestComputedFields(value.manifest),
+  };
+}
+
+function stripManifestComputedFields(
+  manifest: PortableMemoryPackageForIntegrity["manifest"],
+): Omit<PortableMemoryPackageManifest, "packageId" | "integrity"> {
+  const { packageId: _packageId, integrity: _integrity, ...rest } = manifest;
+  return rest;
+}
+
+function stripManifestIntegrity<T extends { integrity?: PortableMemoryIntegrityMetadata }>(
+  manifest: T,
+): Omit<T, "integrity"> {
+  const { integrity: _integrity, ...rest } = manifest;
+  return rest;
+}
+
+function validateIntegrityMetadata(value: unknown, errors: string[]): void {
+  if (!isRecord(value)) {
+    errors.push("manifest.integrity must be an object.");
+    return;
+  }
+
+  if (value.checksumAlgorithm !== portableMemoryChecksumAlgorithm) {
+    errors.push(`manifest.integrity.checksumAlgorithm must be ${portableMemoryChecksumAlgorithm}.`);
+  }
+  if (value.canonicalization !== portableMemoryCanonicalization) {
+    errors.push(`manifest.integrity.canonicalization must be ${portableMemoryCanonicalization}.`);
+  }
+  requireNonEmptyString(value.packageChecksum, "manifest.integrity.packageChecksum", errors);
+
+  if (!isRecord(value.sections)) {
+    errors.push("manifest.integrity.sections must be an object.");
+    return;
+  }
+
+  const sectionNames: PortableMemoryIntegritySectionName[] = [
+    "manifest",
+    "provenance",
+    "matter",
+    "documents",
+    "chunks",
+    "citations",
+    "canonicalEntities",
+    "entityRelationships",
+    "timelineEvents",
+    "graphNodes",
+    "graphEdges",
+    "evidenceLinks",
+  ];
+
+  sectionNames.forEach((sectionName) => {
+    const section = value.sections[sectionName];
+    if (!isRecord(section)) {
+      errors.push(`manifest.integrity.sections.${sectionName} must be an object.`);
+      return;
+    }
+
+    requireNumber(section.recordCount, `manifest.integrity.sections.${sectionName}.recordCount`, errors);
+    requireNonEmptyString(section.checksum, `manifest.integrity.sections.${sectionName}.checksum`, errors);
+  });
 }
 
 function requireArray(value: unknown, fieldName: string, errors: string[]): void {

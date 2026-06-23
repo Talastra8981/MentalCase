@@ -37,6 +37,39 @@ async function main() {
     throw new Error("No synthetic demo matter was available to export for importer verification.");
   }
 
+  const tamperedPackage = {
+    ...exported.packageData,
+    payload: {
+      ...exported.packageData.payload,
+      documents: exported.packageData.payload.documents.map((document, index) => (
+        index === 0
+          ? {
+              ...document,
+              title: `${document.title} (tampered)`,
+            }
+          : document
+      )),
+    },
+  };
+
+  let tamperedImportRejected = false;
+  try {
+    await importPortableMemoryPackage({
+      packageData: tamperedPackage,
+      targetMatterReferenceCode: "DEMO-MEMORY-TAMPERED",
+      targetMatterName: "Demo Memory Tampered Matter",
+      resetExistingMatter: true,
+      importedBy: "verify-portable-memory-importer",
+      importerVersion: "phase2a-integrity-slice-4",
+    });
+  } catch (error) {
+    tamperedImportRejected = error instanceof Error && error.message.includes("validation failed");
+  }
+
+  if (!tamperedImportRejected) {
+    throw new Error("Tampered portable memory package was not rejected before import.");
+  }
+
   const imported = await importPortableMemoryPackage({
     packageFilePath: exported.outputPath,
     targetMatterReferenceCode: "DEMO-MEMORY-IMPORTED",
@@ -73,6 +106,8 @@ async function main() {
         dataSourceMode: snapshot.dataSource.mode,
         importedCounts: imported.importedCounts,
         placeholderCounts: imported.placeholderCounts,
+        tamperedImportRejected,
+        integrity: exported.packageData.manifest.integrity,
         snapshotMetrics: {
           documentCount: snapshot.documents.length,
           chunkCount: snapshot.metrics.chunkCount,
