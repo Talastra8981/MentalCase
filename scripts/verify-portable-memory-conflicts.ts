@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,33 +14,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 loadEnvFile(path.join(__dirname, "..", ".env.local"));
-forceLocalFallbackMode();
 
 async function main() {
   const candidates = isSupabaseConfigured()
     ? ["DEMO-MEMORY-HOSTED", "DEMO-SEED-001", "DEMO-MEMORY-LOCAL"]
     : ["DEMO-MEMORY-LOCAL", "DEMO-SEED-001"];
 
-  let exported: Awaited<ReturnType<typeof exportPortableMemoryPackage>> | null = null;
-  for (const matterReferenceCode of candidates) {
-    try {
-      exported = await exportPortableMemoryPackage({
-        matterReferenceCode,
-        exportedBy: "verify-portable-memory-conflicts",
-        exporterVersion: "phase2a-conflicts-slice-6",
-        sourceTag: "memory-engine-mvp-v1",
-      });
-      break;
-    } catch (error) {
-      if (!(error instanceof Error) || !error.message.includes("was not found")) {
-        throw error;
-      }
-    }
+  let exported = await findConflictFixtureExport(candidates);
+  if (!exported) {
+    seedSyntheticConflictFixture();
+    exported = await findConflictFixtureExport(candidates);
   }
 
   if (!exported) {
     throw new Error("No synthetic demo matter was available to export for conflict verification.");
   }
+
+  forceLocalFallbackMode();
 
   await importPortableMemoryPackage({
     packageData: exported.packageData,
@@ -53,9 +44,6 @@ async function main() {
   const relationshipIndexWithEvidence = exported.packageData.payload.entityRelationships.findIndex(
     (relationship) => Boolean(relationship.evidenceSpanId),
   );
-  if (relationshipIndexWithEvidence === -1) {
-    throw new Error("Conflict verification requires at least one relationship with evidence.");
-  }
 
   const conflictingPackageBase = {
     ...exported.packageData,
@@ -205,4 +193,48 @@ function forceLocalFallbackMode() {
   delete process.env.NEXT_PUBLIC_SUPABASE_URL;
   delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+}
+
+function supportsConflictFixture(packageData: Awaited<ReturnType<typeof exportPortableMemoryPackage>>["packageData"]): boolean {
+  const hasEntity = packageData.payload.canonicalEntities.length > 0;
+  const hasRelationshipEvidence = packageData.payload.entityRelationships.some((relationship) => Boolean(relationship.evidenceSpanId));
+  const hasTimelineEvent = packageData.payload.timelineEvents.length > 0;
+  return hasEntity && hasRelationshipEvidence && hasTimelineEvent;
+}
+
+async function findConflictFixtureExport(
+  candidates: string[],
+): Promise<Awaited<ReturnType<typeof exportPortableMemoryPackage>> | null> {
+  for (const matterReferenceCode of candidates) {
+    try {
+      const candidateExport = await exportPortableMemoryPackage({
+        matterReferenceCode,
+        exportedBy: "verify-portable-memory-conflicts",
+        exporterVersion: "phase2a-conflicts-slice-6",
+        sourceTag: "memory-engine-mvp-v1",
+      });
+      if (supportsConflictFixture(candidateExport.packageData)) {
+        return candidateExport;
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("was not found")) {
+        throw error;
+      }
+    }
+  }
+
+  return null;
+}
+
+function seedSyntheticConflictFixture() {
+  const execution = spawnSync("npm", ["run", "verify:demo-memory"], {
+    cwd: path.join(__dirname, ".."),
+    env: process.env,
+    encoding: "utf8",
+  });
+
+  if (execution.status !== 0) {
+    const output = [execution.stdout, execution.stderr].filter(Boolean).join("\n").trim();
+    throw new Error(`Conflict verification could not seed synthetic demo data. ${output}`.trim());
+  }
 }
