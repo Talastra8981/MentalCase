@@ -5,10 +5,15 @@ import {
   writePlatformState,
 } from "@/lib/platform/store";
 import type {
+  CanonicalEntityRecord,
   ChunkRecord,
+  CitationRecord,
+  EvidenceLinkRecord,
+  EntityRelationshipRecord,
   ExtractedEntityRecord,
   ExtractedEventRecord,
   MatterRecord,
+  MatterTimelineEventRecord,
   PlatformState,
   SourceSpanRecord,
 } from "@/lib/platform/types";
@@ -38,6 +43,46 @@ export type ImportPortableMemoryPackageInput = {
   importerVersion?: string;
 };
 
+export type PortableMemoryDuplicateKind = "duplicate-entity" | "duplicate-relationship" | "duplicate-timeline-event";
+export type PortableMemoryConflictKind = "conflicting-entity-label" | "conflicting-relationship-evidence" | "conflicting-timeline-date" | "conflicting-timeline-evidence";
+
+export type PortableMemoryImportDetectionProvenance = {
+  packageId: string;
+  sourceMatterReferenceCode: string;
+  targetMatterId: string;
+  targetMatterReferenceCode: string;
+  importedRecordId: string;
+  importedRecordType: "canonicalEntity" | "entityRelationship" | "timelineEvent";
+  existingRecordId: string;
+  existingRecordType: "canonicalEntity" | "entityRelationship" | "timelineEvent";
+};
+
+export type PortableMemoryImportDuplicate = {
+  kind: PortableMemoryDuplicateKind;
+  resolution: "skip-existing";
+  message: string;
+  provenance: PortableMemoryImportDetectionProvenance;
+  importedValue: Record<string, string | null>;
+  existingValue: Record<string, string | null>;
+};
+
+export type PortableMemoryImportConflict = {
+  kind: PortableMemoryConflictKind;
+  message: string;
+  provenance: PortableMemoryImportDetectionProvenance;
+  importedValue: Record<string, string | null>;
+  existingValue: Record<string, string | null>;
+};
+
+export type PortableMemoryImportDetectionReport = {
+  packageId: string;
+  sourceMatterReferenceCode: string;
+  targetMatterId: string;
+  targetMatterReferenceCode: string;
+  duplicates: PortableMemoryImportDuplicate[];
+  conflicts: PortableMemoryImportConflict[];
+};
+
 export type ImportPortableMemoryPackageResult = {
   packageId: string;
   targetMatterId: string;
@@ -50,7 +95,20 @@ export type ImportPortableMemoryPackageResult = {
     extractedEntityCount: number;
     extractedEventCount: number;
   };
+  detectionReport: PortableMemoryImportDetectionReport;
 };
+
+export class PortableMemoryImportConflictError extends Error {
+  readonly report: PortableMemoryImportDetectionReport;
+
+  constructor(report: PortableMemoryImportDetectionReport) {
+    super(
+      `Portable memory import conflicts detected for ${report.targetMatterReferenceCode}: ${report.conflicts.map((conflict) => conflict.kind).join(", ")}`,
+    );
+    this.name = "PortableMemoryImportConflictError";
+    this.report = report;
+  }
+}
 
 export async function importPortableMemoryPackage(
   input: ImportPortableMemoryPackageInput,
@@ -80,27 +138,25 @@ export async function importPortableMemoryPackage(
   const state = await readPlatformState();
   const existingMatter = state.matters.find((candidate) => candidate.referenceCode === targetMatterReferenceCode);
 
-  if (existingMatter && !input.resetExistingMatter) {
-    throw new Error(
-      `Target matter ${targetMatterReferenceCode} already exists. Re-run with resetExistingMatter=true for reset/recreate test mode.`,
-    );
-  }
-
   let resetApplied = false;
   if (existingMatter) {
-    removeMatterScope(state, existingMatter.id);
-    resetApplied = true;
+    if (input.resetExistingMatter) {
+      removeMatterScope(state, existingMatter.id);
+      resetApplied = true;
+    }
   }
 
   const payload = packageData.payload;
   const targetMatterId = existingMatter?.id ?? createId("matter");
-  const targetMatter: MatterRecord = {
-    ...payload.matter,
-    id: targetMatterId,
-    orgId: state.organization.id,
-    referenceCode: targetMatterReferenceCode,
-    name: targetMatterName,
-  };
+  const targetMatter: MatterRecord = existingMatter && !resetApplied
+    ? existingMatter
+    : {
+        ...payload.matter,
+        id: targetMatterId,
+        orgId: state.organization.id,
+        referenceCode: targetMatterReferenceCode,
+        name: targetMatterName,
+      };
 
   const documentIdMap = createIdMap(payload.documents.map((document) => document.id));
   const chunkIdMap = createIdMap(payload.chunks.map((chunk) => chunk.id));
@@ -131,6 +187,18 @@ export async function importPortableMemoryPackage(
   const sourceSpanIdMap = createIdMap(sourceSpanIds);
   const extractedEntityIdMap = createIdMap(extractedEntityIds);
   const extractedEventIdMap = createIdMap(extractedEventIds);
+
+  const detection = existingMatter && !resetApplied
+    ? detectPortableMemoryImportConflicts({
+        packageData,
+        state,
+        targetMatter,
+      })
+    : createEmptyDetectionReport(packageData, targetMatterId, targetMatterReferenceCode);
+
+  if (detection.report.conflicts.length > 0) {
+    throw new PortableMemoryImportConflictError(detection.report);
+  }
 
   const importedDocuments = payload.documents.map((document) => ({
     ...document,
@@ -222,24 +290,38 @@ export async function importPortableMemoryPackage(
     } satisfies ExtractedEntityRecord;
   });
 
-  const importedCanonicalEntities = payload.canonicalEntities.map((entity) => ({
+  const importedCanonicalEntities = payload.canonicalEntities
+    .filter((entity) => !detection.entityIdResolutions.has(entity.id))
+    .map((entity) => ({
     ...entity,
     id: requireMappedId(canonicalEntityIdMap, entity.id, "canonicalEntity"),
     orgId: state.organization.id,
     matterId: targetMatterId,
-  }));
+    }));
 
-  const importedRelationships = payload.entityRelationships.map((relationship) => ({
+  const importedRelationships = payload.entityRelationships
+    .filter((relationship) => !detection.relationshipIdResolutions.has(relationship.id))
+    .map((relationship) => ({
     ...relationship,
     id: requireMappedId(relationshipIdMap, relationship.id, "relationship"),
     orgId: state.organization.id,
     matterId: targetMatterId,
-    subjectEntityId: requireMappedId(canonicalEntityIdMap, relationship.subjectEntityId, "relationship.subjectEntityId"),
-    objectEntityId: requireMappedId(canonicalEntityIdMap, relationship.objectEntityId, "relationship.objectEntityId"),
+    subjectEntityId: resolveMappedId(
+      canonicalEntityIdMap,
+      detection.entityIdResolutions,
+      relationship.subjectEntityId,
+      "relationship.subjectEntityId",
+    ),
+    objectEntityId: resolveMappedId(
+      canonicalEntityIdMap,
+      detection.entityIdResolutions,
+      relationship.objectEntityId,
+      "relationship.objectEntityId",
+    ),
     evidenceSpanId: relationship.evidenceSpanId
       ? requireMappedId(sourceSpanIdMap, relationship.evidenceSpanId, "relationship.evidenceSpanId")
       : null,
-  }));
+    }));
 
   const importedExtractedEvents = extractedEventIds.map((extractedEventId, index) => {
     const relatedTimelineEvent = payload.timelineEvents.find((event) => event.extractedEventId === extractedEventId)
@@ -285,7 +367,9 @@ export async function importPortableMemoryPackage(
     } satisfies ExtractedEventRecord;
   });
 
-  const importedTimelineEvents = payload.timelineEvents.map((event) => ({
+  const importedTimelineEvents = payload.timelineEvents
+    .filter((event) => !detection.timelineEventIdResolutions.has(event.id))
+    .map((event) => ({
     ...event,
     id: requireMappedId(timelineEventIdMap, event.id, "timelineEvent"),
     orgId: state.organization.id,
@@ -293,15 +377,19 @@ export async function importPortableMemoryPackage(
     extractedEventId: event.extractedEventId
       ? requireMappedId(extractedEventIdMap, event.extractedEventId, "timelineEvent.extractedEventId")
       : null,
-  }));
+    }));
 
   const importedGraphNodes = payload.graphNodes.map((node) => ({
     ...node,
     id: requireMappedId(graphNodeIdMap, node.id, "graphNode"),
     orgId: state.organization.id,
     matterId: targetMatterId,
-    sourceEntityId: node.sourceEntityId ? requireMappedId(canonicalEntityIdMap, node.sourceEntityId, "graphNode.sourceEntityId") : null,
-    sourceEventId: node.sourceEventId ? requireMappedId(timelineEventIdMap, node.sourceEventId, "graphNode.sourceEventId") : null,
+    sourceEntityId: node.sourceEntityId
+      ? resolveMappedId(canonicalEntityIdMap, detection.entityIdResolutions, node.sourceEntityId, "graphNode.sourceEntityId")
+      : null,
+    sourceEventId: node.sourceEventId
+      ? resolveMappedId(timelineEventIdMap, detection.timelineEventIdResolutions, node.sourceEventId, "graphNode.sourceEventId")
+      : null,
     sourceDocumentId: node.sourceDocumentId ? requireMappedId(documentIdMap, node.sourceDocumentId, "graphNode.sourceDocumentId") : null,
   }));
 
@@ -313,10 +401,20 @@ export async function importPortableMemoryPackage(
     fromNodeId: requireMappedId(graphNodeIdMap, edge.fromNodeId, "graphEdge.fromNodeId"),
     toNodeId: requireMappedId(graphNodeIdMap, edge.toNodeId, "graphEdge.toNodeId"),
     sourceRelationshipId: edge.sourceRelationshipId
-      ? requireMappedId(relationshipIdMap, edge.sourceRelationshipId, "graphEdge.sourceRelationshipId")
+      ? resolveMappedId(
+          relationshipIdMap,
+          detection.relationshipIdResolutions,
+          edge.sourceRelationshipId,
+          "graphEdge.sourceRelationshipId",
+        )
       : null,
     sourceTimelineEventId: edge.sourceTimelineEventId
-      ? requireMappedId(timelineEventIdMap, edge.sourceTimelineEventId, "graphEdge.sourceTimelineEventId")
+      ? resolveMappedId(
+          timelineEventIdMap,
+          detection.timelineEventIdResolutions,
+          edge.sourceTimelineEventId,
+          "graphEdge.sourceTimelineEventId",
+        )
       : null,
   }));
 
@@ -336,7 +434,9 @@ export async function importPortableMemoryPackage(
     metadata: remapEvidenceLinkMetadata(link.metadata, timelineEventIdMap),
   }));
 
-  state.matters = [targetMatter, ...state.matters.filter((candidate) => candidate.id !== targetMatterId)];
+  if (!existingMatter || resetApplied) {
+    state.matters = [targetMatter, ...state.matters.filter((candidate) => candidate.id !== targetMatterId)];
+  }
   state.documents = [...state.documents, ...importedDocuments];
   state.sourceSpans = [...state.sourceSpans, ...importedSourceSpans];
   state.chunks = [...state.chunks, ...importedChunks];
@@ -364,8 +464,16 @@ export async function importPortableMemoryPackage(
       extractedEntityCount: importedExtractedEntities.length,
       extractedEventCount: importedExtractedEvents.length,
     },
+    detectionReport: detection.report,
   };
 }
+
+type DetectionResolution = {
+  report: PortableMemoryImportDetectionReport;
+  entityIdResolutions: Map<string, string>;
+  relationshipIdResolutions: Map<string, string>;
+  timelineEventIdResolutions: Map<string, string>;
+};
 
 async function loadPortableMemoryPackage(input: ImportPortableMemoryPackageInput): Promise<unknown> {
   if (typeof input.packageData !== "undefined") {
@@ -387,6 +495,233 @@ function assertSyntheticDemoPackage(packageData: PortableMemoryPackage): void {
   if (!isSyntheticDemoMatter(packageData.manifest.sourceMatterReferenceCode, packageData.manifest.sourceMatterName)) {
     throw new Error("Portable memory importer slice 3 only allows synthetic/demo matter packages.");
   }
+}
+
+function createEmptyDetectionReport(
+  packageData: PortableMemoryPackage,
+  targetMatterId: string,
+  targetMatterReferenceCode: string,
+): DetectionResolution {
+  return {
+    report: {
+      packageId: packageData.manifest.packageId,
+      sourceMatterReferenceCode: packageData.manifest.sourceMatterReferenceCode,
+      targetMatterId,
+      targetMatterReferenceCode,
+      duplicates: [],
+      conflicts: [],
+    },
+    entityIdResolutions: new Map(),
+    relationshipIdResolutions: new Map(),
+    timelineEventIdResolutions: new Map(),
+  };
+}
+
+function detectPortableMemoryImportConflicts(input: {
+  packageData: PortableMemoryPackage;
+  state: PlatformState;
+  targetMatter: MatterRecord;
+}): DetectionResolution {
+  const { packageData, state, targetMatter } = input;
+  const report = createEmptyDetectionReport(
+    packageData,
+    targetMatter.id,
+    targetMatter.referenceCode,
+  );
+  const existingEntities = state.canonicalEntities.filter((entity) => entity.matterId === targetMatter.id);
+  const existingRelationships = state.entityRelationships.filter((relationship) => relationship.matterId === targetMatter.id);
+  const existingTimelineEvents = state.matterTimelineEvents.filter((event) => event.matterId === targetMatter.id);
+  const existingCitations = state.citations.filter((citation) => citation.matterId === targetMatter.id);
+  const existingEvidenceLinks = state.evidenceLinks.filter((link) => link.matterId === targetMatter.id);
+
+  const existingEntityById = new Map(existingEntities.map((entity) => [entity.id, entity]));
+  const importedEntityById = new Map(packageData.payload.canonicalEntities.map((entity) => [entity.id, entity]));
+  const importedCitationsById = new Map(packageData.payload.citations.map((citation) => [citation.id, citation]));
+
+  const entityIdResolutions = new Map<string, string>();
+  const relationshipIdResolutions = new Map<string, string>();
+  const timelineEventIdResolutions = new Map<string, string>();
+
+  for (const importedEntity of packageData.payload.canonicalEntities) {
+    const candidates = existingEntities.filter(
+      (existingEntity) => existingEntity.entityType === importedEntity.entityType && existingEntity.normalizedLabel === importedEntity.normalizedLabel,
+    );
+
+    if (candidates.length === 0) {
+      continue;
+    }
+
+    const exactMatch = candidates.find((candidate) => candidate.preferredLabel === importedEntity.preferredLabel) ?? null;
+    if (exactMatch) {
+      entityIdResolutions.set(importedEntity.id, exactMatch.id);
+      report.report.duplicates.push({
+        kind: "duplicate-entity",
+        resolution: "skip-existing",
+        message: `Exact entity duplicate detected for ${importedEntity.preferredLabel}.`,
+        provenance: buildDetectionProvenance(packageData, targetMatter, importedEntity.id, "canonicalEntity", exactMatch.id, "canonicalEntity"),
+        importedValue: {
+          entityType: importedEntity.entityType,
+          normalizedLabel: importedEntity.normalizedLabel,
+          preferredLabel: importedEntity.preferredLabel,
+        },
+        existingValue: {
+          entityType: exactMatch.entityType,
+          normalizedLabel: exactMatch.normalizedLabel,
+          preferredLabel: exactMatch.preferredLabel,
+        },
+      });
+      continue;
+    }
+
+    const conflicting = candidates[0];
+    report.report.conflicts.push({
+      kind: "conflicting-entity-label",
+      message: `Entity label conflict detected for normalized label ${importedEntity.normalizedLabel}.`,
+      provenance: buildDetectionProvenance(packageData, targetMatter, importedEntity.id, "canonicalEntity", conflicting.id, "canonicalEntity"),
+      importedValue: {
+        entityType: importedEntity.entityType,
+        normalizedLabel: importedEntity.normalizedLabel,
+        preferredLabel: importedEntity.preferredLabel,
+      },
+      existingValue: {
+        entityType: conflicting.entityType,
+        normalizedLabel: conflicting.normalizedLabel,
+        preferredLabel: conflicting.preferredLabel,
+      },
+    });
+  }
+
+  for (const importedRelationship of packageData.payload.entityRelationships) {
+    const importedSubject = importedEntityById.get(importedRelationship.subjectEntityId);
+    const importedObject = importedEntityById.get(importedRelationship.objectEntityId);
+    if (!importedSubject || !importedObject) {
+      continue;
+    }
+
+    const importedEvidence = normalizeEvidenceRefs(getImportedSourceSpanEvidenceRefs(importedRelationship.evidenceSpanId, packageData.payload.citations));
+    const candidates = existingRelationships.filter((existingRelationship) => {
+      const existingSubject = existingEntityById.get(existingRelationship.subjectEntityId);
+      const existingObject = existingEntityById.get(existingRelationship.objectEntityId);
+      return Boolean(
+        existingSubject
+          && existingObject
+          && existingRelationship.relationshipType === importedRelationship.relationshipType
+          && existingSubject.normalizedLabel === importedSubject.normalizedLabel
+          && existingObject.normalizedLabel === importedObject.normalizedLabel,
+      );
+    });
+
+    if (candidates.length === 0) {
+      continue;
+    }
+
+    const exactMatch = candidates.find((candidate) => {
+      const existingEvidence = normalizeEvidenceRefs(getExistingSourceSpanEvidenceRefs(candidate.evidenceSpanId, existingCitations));
+      return arraysEqual(importedEvidence, existingEvidence);
+    }) ?? null;
+
+    if (exactMatch) {
+      relationshipIdResolutions.set(importedRelationship.id, exactMatch.id);
+      report.report.duplicates.push({
+        kind: "duplicate-relationship",
+        resolution: "skip-existing",
+        message: `Exact relationship duplicate detected for ${importedRelationship.relationshipType}.`,
+        provenance: buildDetectionProvenance(packageData, targetMatter, importedRelationship.id, "entityRelationship", exactMatch.id, "entityRelationship"),
+        importedValue: {
+          relationshipType: importedRelationship.relationshipType,
+          subjectLabel: importedSubject.preferredLabel,
+          objectLabel: importedObject.preferredLabel,
+          evidenceRefs: importedEvidence.join(" | ") || null,
+        },
+        existingValue: buildExistingRelationshipValue(exactMatch, existingEntityById, existingCitations),
+      });
+      continue;
+    }
+
+    const conflicting = candidates[0];
+    report.report.conflicts.push({
+      kind: "conflicting-relationship-evidence",
+      message: `Relationship evidence conflict detected for ${importedRelationship.relationshipType}.`,
+      provenance: buildDetectionProvenance(packageData, targetMatter, importedRelationship.id, "entityRelationship", conflicting.id, "entityRelationship"),
+      importedValue: {
+        relationshipType: importedRelationship.relationshipType,
+        subjectLabel: importedSubject.preferredLabel,
+        objectLabel: importedObject.preferredLabel,
+        evidenceRefs: importedEvidence.join(" | ") || null,
+      },
+      existingValue: buildExistingRelationshipValue(conflicting, existingEntityById, existingCitations),
+    });
+  }
+
+  for (const importedTimelineEvent of packageData.payload.timelineEvents) {
+    const importedEvidence = normalizeEvidenceRefs(
+      getImportedTimelineEvidenceRefs(importedTimelineEvent.id, packageData.payload.evidenceLinks, importedCitationsById),
+    );
+    const importedTitle = normalizeTitle(importedTimelineEvent.title);
+    const candidates = existingTimelineEvents.filter((event) => normalizeTitle(event.title) === importedTitle);
+
+    if (candidates.length === 0) {
+      continue;
+    }
+
+    const exactMatch = candidates.find((candidate) => {
+      const existingEvidence = normalizeEvidenceRefs(getExistingTimelineEvidenceRefs(candidate.id, existingEvidenceLinks, existingCitations));
+      return candidate.eventDate === importedTimelineEvent.eventDate && arraysEqual(importedEvidence, existingEvidence);
+    }) ?? null;
+
+    if (exactMatch) {
+      timelineEventIdResolutions.set(importedTimelineEvent.id, exactMatch.id);
+      report.report.duplicates.push({
+        kind: "duplicate-timeline-event",
+        resolution: "skip-existing",
+        message: `Exact timeline event duplicate detected for ${importedTimelineEvent.title}.`,
+        provenance: buildDetectionProvenance(packageData, targetMatter, importedTimelineEvent.id, "timelineEvent", exactMatch.id, "timelineEvent"),
+        importedValue: {
+          title: importedTimelineEvent.title,
+          eventDate: importedTimelineEvent.eventDate,
+          evidenceRefs: importedEvidence.join(" | ") || null,
+        },
+        existingValue: buildExistingTimelineValue(exactMatch, existingEvidenceLinks, existingCitations),
+      });
+      continue;
+    }
+
+    const conflictingDate = candidates.find((candidate) => candidate.eventDate !== importedTimelineEvent.eventDate) ?? null;
+    if (conflictingDate) {
+      report.report.conflicts.push({
+        kind: "conflicting-timeline-date",
+        message: `Timeline date conflict detected for ${importedTimelineEvent.title}.`,
+        provenance: buildDetectionProvenance(packageData, targetMatter, importedTimelineEvent.id, "timelineEvent", conflictingDate.id, "timelineEvent"),
+        importedValue: {
+          title: importedTimelineEvent.title,
+          eventDate: importedTimelineEvent.eventDate,
+          evidenceRefs: importedEvidence.join(" | ") || null,
+        },
+        existingValue: buildExistingTimelineValue(conflictingDate, existingEvidenceLinks, existingCitations),
+      });
+      continue;
+    }
+
+    const conflictingEvidence = candidates[0];
+    report.report.conflicts.push({
+      kind: "conflicting-timeline-evidence",
+      message: `Timeline evidence conflict detected for ${importedTimelineEvent.title}.`,
+      provenance: buildDetectionProvenance(packageData, targetMatter, importedTimelineEvent.id, "timelineEvent", conflictingEvidence.id, "timelineEvent"),
+      importedValue: {
+        title: importedTimelineEvent.title,
+        eventDate: importedTimelineEvent.eventDate,
+        evidenceRefs: importedEvidence.join(" | ") || null,
+      },
+      existingValue: buildExistingTimelineValue(conflictingEvidence, existingEvidenceLinks, existingCitations),
+    });
+  }
+
+  return {
+    report: report.report,
+    entityIdResolutions,
+    relationshipIdResolutions,
+    timelineEventIdResolutions,
+  };
 }
 
 function removeMatterScope(state: PlatformState, matterId: string): void {
@@ -438,6 +773,15 @@ function createIdMap(ids: string[]): Map<string, string> {
   return new Map(ids.map((id) => [id, createId("portable-memory")]));
 }
 
+function resolveMappedId(
+  createdIdMap: Map<string, string>,
+  resolvedIdMap: Map<string, string>,
+  originalId: string,
+  label: string,
+): string {
+  return resolvedIdMap.get(originalId) ?? requireMappedId(createdIdMap, originalId, label);
+}
+
 function requireMappedId(idMap: Map<string, string>, originalId: string, label: string): string {
   const mappedId = idMap.get(originalId);
   if (!mappedId) {
@@ -481,4 +825,100 @@ function isSyntheticDemoMatter(referenceCode: string, name: string): boolean {
   const normalizedReferenceCode = referenceCode.toUpperCase();
   const normalizedName = name.toLowerCase();
   return normalizedReferenceCode.startsWith("DEMO-") || normalizedName.includes("demo") || normalizedName.includes("synthetic");
+}
+
+function buildDetectionProvenance(
+  packageData: PortableMemoryPackage,
+  targetMatter: MatterRecord,
+  importedRecordId: string,
+  importedRecordType: PortableMemoryImportDetectionProvenance["importedRecordType"],
+  existingRecordId: string,
+  existingRecordType: PortableMemoryImportDetectionProvenance["existingRecordType"],
+): PortableMemoryImportDetectionProvenance {
+  return {
+    packageId: packageData.manifest.packageId,
+    sourceMatterReferenceCode: packageData.manifest.sourceMatterReferenceCode,
+    targetMatterId: targetMatter.id,
+    targetMatterReferenceCode: targetMatter.referenceCode,
+    importedRecordId,
+    importedRecordType,
+    existingRecordId,
+    existingRecordType,
+  };
+}
+
+function getImportedSourceSpanEvidenceRefs(sourceSpanId: string | null, citations: CitationRecord[]): string[] {
+  if (!sourceSpanId) {
+    return [];
+  }
+
+  return citations.filter((citation) => citation.sourceSpanId === sourceSpanId).map((citation) => citation.citationLabel);
+}
+
+function getExistingSourceSpanEvidenceRefs(sourceSpanId: string | null, citations: CitationRecord[]): string[] {
+  if (!sourceSpanId) {
+    return [];
+  }
+
+  return citations.filter((citation) => citation.sourceSpanId === sourceSpanId).map((citation) => citation.citationLabel);
+}
+
+function getImportedTimelineEvidenceRefs(
+  timelineEventId: string,
+  evidenceLinks: EvidenceLinkRecord[],
+  citationsById: Map<string, CitationRecord>,
+): string[] {
+  return evidenceLinks
+    .filter((link) => link.metadata.timelineEventId === timelineEventId)
+    .map((link) => (link.citationId ? citationsById.get(link.citationId)?.citationLabel ?? null : null))
+    .filter((label): label is string => Boolean(label));
+}
+
+function getExistingTimelineEvidenceRefs(
+  timelineEventId: string,
+  evidenceLinks: EvidenceLinkRecord[],
+  citations: CitationRecord[],
+): string[] {
+  const citationsById = new Map(citations.map((citation) => [citation.id, citation]));
+  return evidenceLinks
+    .filter((link) => link.metadata.timelineEventId === timelineEventId)
+    .map((link) => (link.citationId ? citationsById.get(link.citationId)?.citationLabel ?? null : null))
+    .filter((label): label is string => Boolean(label));
+}
+
+function normalizeEvidenceRefs(values: string[]): string[] {
+  return [...new Set(values.map((value) => value.trim()).filter((value) => value.length > 0))].sort();
+}
+
+function arraysEqual(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function normalizeTitle(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function buildExistingRelationshipValue(
+  relationship: EntityRelationshipRecord,
+  existingEntityById: Map<string, CanonicalEntityRecord>,
+  citations: CitationRecord[],
+): Record<string, string | null> {
+  return {
+    relationshipType: relationship.relationshipType,
+    subjectLabel: existingEntityById.get(relationship.subjectEntityId)?.preferredLabel ?? null,
+    objectLabel: existingEntityById.get(relationship.objectEntityId)?.preferredLabel ?? null,
+    evidenceRefs: normalizeEvidenceRefs(getExistingSourceSpanEvidenceRefs(relationship.evidenceSpanId, citations)).join(" | ") || null,
+  };
+}
+
+function buildExistingTimelineValue(
+  event: MatterTimelineEventRecord,
+  evidenceLinks: EvidenceLinkRecord[],
+  citations: CitationRecord[],
+): Record<string, string | null> {
+  return {
+    title: event.title,
+    eventDate: event.eventDate,
+    evidenceRefs: normalizeEvidenceRefs(getExistingTimelineEvidenceRefs(event.id, evidenceLinks, citations)).join(" | ") || null,
+  };
 }

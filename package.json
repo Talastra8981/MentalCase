@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
+    "verify:portable-memory-conflicts": "tsx scripts/verify-portable-memory-conflicts.ts",
     "verify:portable-memory-snapshots": "tsx scripts/verify-portable-memory-snapshots.ts",
     "verify:portable-memory-importer": "tsx scripts/verify-portable-memory-importer.ts",
     "verify:portable-memory-exporter": "tsx scripts/verify-portable-memory-exporter.ts",
